@@ -1,0 +1,490 @@
+//+------------------------------------------------------------------+
+//|                                              SuperTrendaster.mq5 |
+//|                         Based on SuperTrend by Salman Soltaniyan |
+//|                                             https://www.mql5.com |
+//+------------------------------------------------------------------+
+#property copyright "Based on SuperTrend by Salman Soltaniyan"
+#property link      "https://www.mql5.com"
+#property version   "1.00"
+#property description "Expert Advisor based on SuperTrend indicator"
+#property description "BUY: Price breaks SuperTrend from below, close above"
+#property description "SELL: Price breaks SuperTrend from above, close below"
+
+//--- Includes ---
+#include <Trade\Trade.mql5>
+#include <Trade\PositionInfo.mql5>
+#include <Trade\SymbolInfo.mql5>
+#include <Trade\AccountInfo.mql5>
+
+//--- Input Parameters ---
+input group "SuperTrend Settings"
+input int      ATR_Period        = 22;               // Period for ATR calculation
+input double   Multiplier        = 3.0;              // ATR multiplier
+input bool     TakeWicksIntoAccount = true;          // Include wicks in calculations
+input bool     EnableVisualization = true;           // Draw SuperTrend on chart
+
+input group "Trading Settings"
+input double   LotSize          = 0.1;               // Fixed lot size
+input bool     EnableShortTrades = false;            // Enable SHORT trades
+input int      MagicNumber      = 12345;             // Expert Magic Number
+input int      Slippage         = 10;                // Slippage in points
+input string   TradeComment     = "SuperTrend EA";   // Trade comment
+
+input group "Risk Management"
+input bool     UseStopLoss      = true;              // Use Stop Loss
+input double   StopLossATR      = 2.0;               // Stop Loss in ATR multiples
+input bool     UseTakeProfit    = false;             // Use Take Profit
+input double   TakeProfitATR    = 4.0;               // Take Profit in ATR multiples
+
+//--- Global Variables ---
+CTrade         trade;           // Trading object
+CPositionInfo  positionInfo;    // Position information
+CSymbolInfo    symbolInfo;      // Symbol information
+CAccountInfo   accountInfo;     // Account information
+
+//--- SuperTrend buffers ---
+double         superTrendBuffer[];
+double         superTrendColorBuffer[];
+double         superTrendDirectionBuffer[];
+int            atrHandle;
+datetime       lastBarTime;
+
+//--- Graphic objects prefix ---
+string         objPrefix = "SuperTrendEA_";
+
+//+------------------------------------------------------------------+
+//| Expert initialization function                                   |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   //--- Initialize trading objects
+   trade.SetExpertMagicNumber(MagicNumber);
+   trade.SetDeviationInPoints(Slippage);
+   trade.SetTypeFillingBySymbol(_Symbol);
+   
+   //--- Initialize symbol info
+   if(!symbolInfo.Name(_Symbol))
+      return INIT_FAILED;
+   
+   //--- Create ATR indicator handle
+   atrHandle = iATR(_Symbol, _Period, ATR_Period);
+   if(atrHandle == INVALID_HANDLE)
+   {
+      Print("Error creating ATR indicator. Error code: ", GetLastError());
+      return INIT_FAILED;
+   }
+   
+   //--- Set buffer arrays as series
+   ArraySetAsSeries(superTrendBuffer, true);
+   ArraySetAsSeries(superTrendColorBuffer, true);
+   ArraySetAsSeries(superTrendDirectionBuffer, true);
+   
+   //--- Check if visualization is enabled
+   if(EnableVisualization)
+   {
+      // Create buffer arrays for visualization
+      ArrayResize(superTrendBuffer, 1000);
+      ArrayResize(superTrendColorBuffer, 1000);
+      ArrayResize(superTrendDirectionBuffer, 1000);
+   }
+   
+   //--- Get last bar time
+   datetime times[];
+   CopyTime(_Symbol, _Period, 0, 1, times);
+   lastBarTime = times[0];
+   
+   return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| Expert deinitialization function                                 |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   //--- Release ATR handle
+   IndicatorRelease(atrHandle);
+   
+   //--- Remove all graphic objects
+   if(EnableVisualization)
+      ObjectsDeleteAll(0, objPrefix);
+   
+   Comment("");
+}
+
+//+------------------------------------------------------------------+
+//| Expert tick function                                             |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   //--- Check for new bar
+   if(!IsNewBar())
+      return;
+   
+   //--- Calculate SuperTrend values
+   if(!CalculateSuperTrend())
+      return;
+   
+   //--- Check trading signals
+   CheckForSignals();
+   
+   //--- Update visualization if enabled
+   if(EnableVisualization)
+      UpdateVisualization();
+}
+
+//+------------------------------------------------------------------+
+//| Check if new bar has formed                                      |
+//+------------------------------------------------------------------+
+bool IsNewBar()
+{
+   datetime times[];
+   if(CopyTime(_Symbol, _Period, 0, 1, times) != 1)
+      return false;
+   
+   if(times[0] != lastBarTime)
+   {
+      lastBarTime = times[0];
+      return true;
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Calculate SuperTrend values                                      |
+//+------------------------------------------------------------------+
+bool CalculateSuperTrend()
+{
+   //--- Get current and previous bar data
+   double open[], high[], low[], close[];
+   datetime time[];
+   
+   if(CopyOpen(_Symbol, _Period, 0, 3, open) != 3 ||
+      CopyHigh(_Symbol, _Period, 0, 3, high) != 3 ||
+      CopyLow(_Symbol, _Period, 0, 3, low) != 3 ||
+      CopyClose(_Symbol, _Period, 0, 3, close) != 3 ||
+      CopyTime(_Symbol, _Period, 0, 3, time) != 3)
+      return false;
+   
+   //--- Get ATR values
+   double atrBuffer[];
+   if(CopyBuffer(atrHandle, 0, 0, 3, atrBuffer) != 3)
+      return false;
+   
+   //--- Variables for calculation
+   double srcPrice, highPrice, lowPrice, atr;
+   double longStop, longStopPrev, shortStop, shortStopPrev;
+   int supertrend_dir = 1;
+   
+   //--- Calculate for current bar (index 0)
+   // Source price (using median as in original)
+   srcPrice = (high[0] + low[0]) / 2.0;
+   
+   // High and low prices considering wicks
+   highPrice = TakeWicksIntoAccount ? high[0] : close[0];
+   lowPrice = TakeWicksIntoAccount ? low[0] : close[0];
+   
+   atr = atrBuffer[0];
+   
+   // Calculate long stop (support)
+   longStop = srcPrice - Multiplier * atr;
+   
+   // Get previous SuperTrend value if exists
+   double prevSuperTrend = 0;
+   if(ArraySize(superTrendBuffer) > 1)
+      prevSuperTrend = superTrendBuffer[1];
+   
+   longStopPrev = prevSuperTrend;
+   
+   // Adjust long stop
+   if(longStop > 0)
+   {
+      if(open[0] == close[0] && open[0] == low[0] && open[0] == high[0])
+         longStop = longStopPrev;
+      else
+         longStop = (lowPrice > longStopPrev ? MathMax(longStop, longStopPrev) : longStop);
+   }
+   else
+      longStop = longStopPrev;
+   
+   // Calculate short stop (resistance)
+   shortStop = srcPrice + Multiplier * atr;
+   shortStopPrev = prevSuperTrend;
+   
+   if(shortStop > 0)
+   {
+      if(open[0] == close[0] && open[0] == low[0] && open[0] == high[0])
+         shortStop = shortStopPrev;
+      else
+         shortStop = (highPrice < shortStopPrev ? MathMin(shortStop, shortStopPrev) : shortStop);
+   }
+   else
+      shortStop = shortStopPrev;
+   
+   // Determine SuperTrend direction
+   if(ArraySize(superTrendDirectionBuffer) > 1)
+      supertrend_dir = (int)superTrendDirectionBuffer[1];
+   
+   // Check for direction change
+   if(supertrend_dir == -1 && highPrice > shortStopPrev)
+      supertrend_dir = 1;
+   else if(supertrend_dir == 1 && lowPrice < longStopPrev)
+      supertrend_dir = -1;
+   
+   // Set SuperTrend values
+   if(supertrend_dir == 1)
+   {
+      superTrendBuffer[0] = longStop;
+      superTrendDirectionBuffer[0] = 1;
+      superTrendColorBuffer[0] = 0;
+   }
+   else
+   {
+      superTrendBuffer[0] = shortStop;
+      superTrendDirectionBuffer[0] = -1;
+      superTrendColorBuffer[0] = 1;
+   }
+   
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Check for trading signals                                        |
+//+------------------------------------------------------------------+
+void CheckForSignals()
+{
+   //--- Get current and previous bar data
+   double open[], high[], low[], close[];
+   
+   if(CopyOpen(_Symbol, _Period, 0, 2, open) != 2 ||
+      CopyHigh(_Symbol, _Period, 0, 2, high) != 2 ||
+      CopyLow(_Symbol, _Period, 0, 2, low) != 2 ||
+      CopyClose(_Symbol, _Period, 0, 2, close) != 2)
+      return;
+   
+   //--- Get SuperTrend values for previous and current bars
+   if(ArraySize(superTrendBuffer) < 2)
+      return;
+   
+   double currentSuperTrend = superTrendBuffer[0];
+   double prevSuperTrend = superTrendBuffer[1];
+   int currentDirection = (int)superTrendDirectionBuffer[0];
+   int prevDirection = (int)superTrendDirectionBuffer[1];
+   
+   //--- Check if we have an open position
+   bool hasBuyPosition = positionInfo.SelectByMagic(_Symbol, MagicNumber);
+   bool hasSellPosition = false;
+   
+   if(hasBuyPosition)
+   {
+      if(positionInfo.PositionType() != POSITION_TYPE_BUY)
+         hasSellPosition = true;
+   }
+   
+   //--- BUY SIGNAL: Price breaks SuperTrend from below, close above
+   if(prevDirection == -1 && currentDirection == 1) // Direction changed to up
+   {
+      if(close[1] <= prevSuperTrend && close[0] > currentSuperTrend)
+      {
+         // Close any sell position first
+         if(hasSellPosition)
+            ClosePosition(POSITION_TYPE_SELL);
+         
+         // Open buy position
+         if(!hasBuyPosition)
+            OpenBuyPosition();
+      }
+   }
+   
+   //--- SELL SIGNAL: Price breaks SuperTrend from above, close below
+   if(EnableShortTrades && prevDirection == 1 && currentDirection == -1) // Direction changed to down
+   {
+      if(close[1] >= prevSuperTrend && close[0] < currentSuperTrend)
+      {
+         // Close any buy position first
+         if(hasBuyPosition)
+            ClosePosition(POSITION_TYPE_BUY);
+         
+         // Open sell position
+         if(!hasSellPosition)
+            OpenSellPosition();
+      }
+   }
+   
+   //--- EXIT SIGNALS
+   // Exit buy if price breaks SuperTrend from above
+   if(hasBuyPosition && currentDirection == -1 && close[0] < currentSuperTrend)
+      ClosePosition(POSITION_TYPE_BUY);
+   
+   // Exit sell if price breaks SuperTrend from below
+   if(hasSellPosition && currentDirection == 1 && close[0] > currentSuperTrend)
+      ClosePosition(POSITION_TYPE_SELL);
+}
+
+//+------------------------------------------------------------------+
+//| Open buy position                                                |
+//+------------------------------------------------------------------+
+void OpenBuyPosition()
+{
+   //--- Calculate stop loss and take profit
+   double sl = 0, tp = 0;
+   if(UseStopLoss || UseTakeProfit)
+   {
+      double atr = GetCurrentATR();
+      
+      if(UseStopLoss)
+         sl = symbolInfo.Bid() - (StopLossATR * atr);
+      
+      if(UseTakeProfit)
+         tp = symbolInfo.Bid() + (TakeProfitATR * atr);
+   }
+   
+   //--- Open buy position
+   trade.PositionOpen(_Symbol, ORDER_TYPE_BUY, LotSize, symbolInfo.Ask(), sl, tp, TradeComment);
+   
+   if(trade.ResultRetcode() != TRADE_RETCODE_DONE)
+      Print("Buy order failed. Error: ", trade.ResultRetcodeDescription());
+   else
+      Print("Buy position opened at price: ", symbolInfo.Ask());
+}
+
+//+------------------------------------------------------------------+
+//| Open sell position                                               |
+//+------------------------------------------------------------------+
+void OpenSellPosition()
+{
+   //--- Calculate stop loss and take profit
+   double sl = 0, tp = 0;
+   if(UseStopLoss || UseTakeProfit)
+   {
+      double atr = GetCurrentATR();
+      
+      if(UseStopLoss)
+         sl = symbolInfo.Ask() + (StopLossATR * atr);
+      
+      if(UseTakeProfit)
+         tp = symbolInfo.Ask() - (TakeProfitATR * atr);
+   }
+   
+   //--- Open sell position
+   trade.PositionOpen(_Symbol, ORDER_TYPE_SELL, LotSize, symbolInfo.Bid(), sl, tp, TradeComment);
+   
+   if(trade.ResultRetcode() != TRADE_RETCODE_DONE)
+      Print("Sell order failed. Error: ", trade.ResultRetcodeDescription());
+   else
+      Print("Sell position opened at price: ", symbolInfo.Bid());
+}
+
+//+------------------------------------------------------------------+
+//| Close position                                                   |
+//+------------------------------------------------------------------+
+void ClosePosition(ENUM_POSITION_TYPE positionType)
+{
+   ulong ticket = positionInfo.Ticket();
+   
+   if(positionInfo.SelectByTicket(ticket))
+   {
+      if(positionInfo.PositionType() == positionType)
+      {
+         trade.PositionClose(ticket);
+         
+         if(trade.ResultRetcode() != TRADE_RETCODE_DONE)
+            Print("Close position failed. Error: ", trade.ResultRetcodeDescription());
+         else
+            Print("Position closed. Ticket: ", ticket);
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Get current ATR value                                            |
+//+------------------------------------------------------------------+
+double GetCurrentATR()
+{
+   double atrBuffer[];
+   if(CopyBuffer(atrHandle, 0, 0, 1, atrBuffer) == 1)
+      return atrBuffer[0];
+   
+   return 0;
+}
+
+//+------------------------------------------------------------------+
+//| Update visualization on chart                                    |
+//+------------------------------------------------------------------+
+void UpdateVisualization()
+{
+   //--- Get data for last 200 bars
+   double close[];
+   datetime time[];
+   int barsToShow = 200;
+   
+   if(CopyClose(_Symbol, _Period, 0, barsToShow, close) != barsToShow ||
+      CopyTime(_Symbol, _Period, 0, barsToShow, time) != barsToShow)
+      return;
+   
+   //--- Calculate SuperTrend for visualization
+   for(int i = 0; i < barsToShow; i++)
+   {
+      // This is simplified visualization - in real EA you would need to store more history
+      // For now, we'll just draw the current SuperTrend line
+      string objName = objPrefix + "Line_" + IntegerToString(i);
+      
+      if(i < ArraySize(superTrendBuffer) && i < barsToShow)
+      {
+         // Calculate SuperTrend for this bar (simplified)
+         double atr = GetCurrentATR(); // Note: This gets current ATR only
+         double srcPrice = close[i];
+         double superTrendValue = 0;
+         color lineColor;
+         
+         if(i == 0)
+         {
+            superTrendValue = superTrendBuffer[0];
+            lineColor = superTrendColorBuffer[0] == 0 ? clrGreen : clrRed;
+         }
+         else
+         {
+            // Simplified calculation for visualization
+            // In real implementation, you should calculate each bar properly
+            superTrendValue = superTrendBuffer[0]; // Using current value for all bars
+            lineColor = clrGray;
+         }
+         
+         // Create or update object
+         if(ObjectFind(0, objName) < 0)
+         {
+            ObjectCreate(0, objName, OBJ_TREND, 0, time[i], superTrendValue, 
+                         (i > 0 ? time[i-1] : time[i]), superTrendValue);
+            ObjectSetInteger(0, objName, OBJPROP_COLOR, lineColor);
+            ObjectSetInteger(0, objName, OBJPROP_WIDTH, 1);
+            ObjectSetInteger(0, objName, OBJPROP_RAY_RIGHT, false);
+            ObjectSetInteger(0, objName, OBJPROP_HIDDEN, false);
+         }
+         else
+         {
+            ObjectMove(0, objName, 0, time[i], superTrendValue);
+            ObjectSetInteger(0, objName, OBJPROP_COLOR, lineColor);
+         }
+      }
+   }
+   
+   //--- Remove old objects
+   for(int i = barsToShow; i < barsToShow + 100; i++)
+   {
+      string objName = objPrefix + "Line_" + IntegerToString(i);
+      if(ObjectFind(0, objName) >= 0)
+         ObjectDelete(0, objName);
+   }
+   
+   //--- Display info on chart
+   string infoText = "SuperTrend Expert Advisor\n";
+   infoText += "=====================\n";
+   infoText += "ATR Period: " + IntegerToString(ATR_Period) + "\n";
+   infoText += "Multiplier: " + DoubleToString(Multiplier, 1) + "\n";
+   infoText += "Short Trades: " + (EnableShortTrades ? "ENABLED" : "DISABLED") + "\n";
+   infoText += "Current SuperTrend: " + DoubleToString(superTrendBuffer[0], _Digits) + "\n";
+   infoText += "Direction: " + (superTrendDirectionBuffer[0] == 1 ? "UP" : "DOWN");
+   
+   Comment(infoText);
+}
+
+//+------------------------------------------------------------------+
